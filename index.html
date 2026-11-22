@@ -1134,6 +1134,7 @@ tr.entrega-pend td{background:var(--red-100);}
 .sf-card.agotado .sf-foto{opacity:.5;filter:grayscale(.6);}
 .sf-card.agotado .sf-nombre,.sf-card.agotado .sf-precio{opacity:.65;}
 .sf-stock.agotado{background:var(--red-600);color:#fff;}
+.sf-foto:has(.sf-stock) .sf-nuevo{top:44px;}
 .sf-btn.agotado-btn{background:var(--color-surface-alt);color:var(--color-text-muted);box-shadow:none;cursor:default;}
 @media (max-width:420px){.ss-ver{display:none;}}
 @media (prefers-reduced-motion:reduce){.sf-rubro{transition:none;}}
@@ -1202,6 +1203,20 @@ tr.entrega-pend td{background:var(--red-100);}
 .hc-ver{display:flex;margin:12px auto 0;}
 .hc-der .icon-btn{width:36px;height:36px;flex-shrink:0;}
 .cp-rapidos{display:flex;flex-wrap:wrap;gap:8px;}
+.precio-antes{font-size:.78em;font-weight:600;color:var(--color-text-faint);margin-right:2px;}
+.pl-vista{margin-top:16px;}
+.pl-antes-ahora{display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px;padding:12px 14px;border-radius:12px;background:var(--color-surface-alt);}
+.pl-antes-ahora span{font-size:13px;color:var(--color-text-muted);}
+.pl-antes-ahora b{font-size:18px;font-weight:800;color:var(--red-700);}
+.liq-box{padding:14px 14px 2px;margin-bottom:14px;border-radius:14px;background:color-mix(in srgb, #C0392B 8%, var(--color-surface));border:1px solid color-mix(in srgb, #C0392B 25%, var(--color-border));}
+.liq-calc{display:grid;gap:6px;margin:-4px 0 16px;padding:12px 14px;border-radius:12px;background:var(--color-surface-alt);}
+.liq-calc[hidden]{display:none;}
+.liq-calc div{display:flex;justify-content:space-between;gap:12px;font-size:14px;}
+.liq-calc span{color:var(--color-text-muted);}
+.liq-calc b{font-variant-numeric:tabular-nums;}
+.liq-calc b.rojo{color:var(--red-700);}
+.sf-antes{font-size:.62em;font-weight:600;color:var(--color-text-faint);text-decoration:line-through;margin-right:6px;}
+.sf-desc{display:inline-flex;align-items:center;margin-left:6px;padding:2px 7px;border-radius:999px;background:#C0392B;color:#fff;font-size:.55em;font-weight:800;vertical-align:middle;}
 .cp-queda{margin-top:14px;}
 .ea-borrar{display:flex;margin:16px 0 0;color:var(--red-700);}
 .hc-der{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end;}
@@ -1490,7 +1505,7 @@ const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBh
 const sb = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
 // Cambia con cada entrega del index.html: sirve para saber si el celular tiene la versión nueva.
-const VERSION_PANEL = '16-nov-2026 · v27';
+const VERSION_PANEL = '20-nov-2026 · v28';
 const money = (n) => ((DB.state && DB.state.configuracion && DB.state.configuracion.moneda_simbolo) || 'Q') + ' ' + (Number(n)||0).toFixed(2);
 
 // configuracion llega como filas clave/valor/tipo; el resto del panel espera un objeto plano ya tipado
@@ -2351,6 +2366,11 @@ const DB = {
   // Corregir un abono mal registrado (solo la admin, migración 25). La venta se recalcula sola.
   editarAbono(abonoId, monto){ return rpcRes('fn_editar_abono', { p_abono_id:abonoId, p_monto:monto }); },
   borrarAbono(abonoId){ return rpcRes('fn_borrar_abono', { p_abono_id:abonoId }); },
+  // Liquidaciones (migración 26)
+  areaLiquidacion(){ return (this.state.areas || []).find(a=>a.clave==='liquidacion') || null; },
+  esLiquidacion(p){ return !!p && this.areaDe(p).clave === 'liquidacion'; },
+  pasarALiquidacion(productoId, precio, piezas){ return rpcRes('fn_pasar_a_liquidacion', { p_producto_id:productoId, p_precio:precio, p_piezas:piezas || null }); },
+  quitarLiquidacion(productoId){ return rpcRes('fn_quitar_liquidacion', { p_producto_id:productoId }); },
   corregirPagoVenta(ventaId, pagado){ return rpcRes('fn_corregir_pago_venta', { p_venta_id:ventaId, p_pagado:pagado }); },
   // Enlace personal del cliente para "Mi cuenta" en el catálogo (migración 24). nuevo = cambia el código.
   enlaceCliente(clienteId, nuevo){ return rpcRes('fn_enlace_cliente', { p_cliente_id:clienteId, p_nuevo:!!nuevo }); },
@@ -2546,7 +2566,7 @@ function aplicarLocal(tipo, a, tmp){
     if(porCant){
       if((Number(p.cantidad) || 0) < n) return { ok:false, error:'SIN_EXISTENCIAS' };
       p.cantidad = (Number(p.cantidad) || 0) - n;
-      if(DB.modoDe(p)==='pedido' && p.cantidad===0) Object.assign(p, { estado:'vendido', vendido_por_id:yo.id, vendido_en:ahora });
+      if((DB.modoDe(p)==='pedido' || DB.esLiquidacion(p)) && p.cantidad===0) Object.assign(p, { estado:'vendido', vendido_por_id:yo.id, vendido_en:ahora });
     } else {
       const libre = p.estado==='en_inventario' || (p.estado==='en_reserva' && (p.reservado_por_id===yo.id || DB.isAdmin()));
       if(!libre) return { ok:false, error:'PRODUCTO_NO_DISPONIBLE' };
@@ -4018,6 +4038,8 @@ function accionesProducto(p, opts){
       ${botonesEstadoWsp(p)}
       ${botonEntrega(p)}
       ${botonClienteVenta(p)}
+      ${p.estado==='en_inventario' && DB.areaLiquidacion() && !DB.esLiquidacion(p) && DB.modoDe(p)!=='pedido' && (!DB.esPorCantidad(p) || (p.cantidad||0)>0) ? `<button class="icon-btn delete" data-action="pasar-liquidacion" data-id="${p.id}" data-tip="Pasar a liquidación">${icon('tag')}</button>` : ''}
+      ${p.estado==='en_inventario' && DB.esLiquidacion(p) && p.area_antes_id ? `<button class="icon-btn confirm" data-action="quitar-liquidacion" data-id="${p.id}" data-tip="Regresar a su precio normal">${icon('undo')}</button>` : ''}
       ${(p.estado==='en_inventario' || p.archivado)?`<button class="icon-btn delete" data-action="eliminar" data-id="${p.id}" data-tip="${p.archivado?'Eliminar ahora':'Eliminar'}">${icon('trash')}</button>`:''}
       ${p.estado==='en_reserva' && p.reservado_por_id!==cur.id?`<button class="icon-btn delete" data-action="liberar" data-id="${p.id}" data-tip="Liberar reserva">${icon('x')}</button>`:''}
       ${p.estado==='devuelto'?`<button class="icon-btn confirm" data-action="reingresar" data-id="${p.id}" data-tip="Regresar a inventario">${icon('undo')}</button>`:''}`;
@@ -4046,7 +4068,7 @@ function productCard(p, opts){
         <div class="name">${escHtml(p.nombre)}${hasVideo?` <span class="pc-video-flag" data-tip="Tiene video">${icon('play')}</span>`:''}</div>
         <div class="cat">${escHtml(p.categoria||'Sin clasificación')}</div>
         ${conRubro ? `<div class="pc-area">${rubroTagHtml(rubro, (DB.tipoDe(p)||{}).nombre)}</div>` : (areaTipoTexto(p)?`<div class="pc-area">${escHtml(areaTipoTexto(p))}</div>`:'')}
-        <span class="price">${money(p.precio_venta)}</span>
+        <span class="price">${precioAntesHtml(p)}${money(p.precio_venta)}</span>
         <span class="pct">${p.porcentaje_ganancia}% comisión</span>
         ${stockLineaHtml(p)}
         ${ubi?`<div class="pc-ubi">${icon('pin')} ${escHtml(ubi.nombre)}</div>`:''}
@@ -4083,7 +4105,7 @@ function productCardSimple(p, opts){
       <div class="pc-photo${foto?'':' vacia'}">${foto?imgMini(foto.url_foto, escHtml(p.nombre)):icon('crate')+'<span>Sin foto</span>'}
         <span class="badge ${info.cls} pc-badge">${info.label}</span>
         <button type="button" class="pc-more" data-action="mas-producto" data-id="${p.id}" aria-label="Más opciones">${icon('dots')}</button></div>
-      <div class="pc-text"><div class="name">${escHtml(p.nombre)}</div><span class="price">${money(p.precio_venta)}</span>${linea}</div>
+      <div class="pc-text"><div class="name">${escHtml(p.nombre)}</div><span class="price">${precioAntesHtml(p)}${money(p.precio_venta)}</span>${linea}</div>
     </div>
     <div class="body">
       ${vende ? `<div class="actions"><button class="btn btn-primary btn-sm" data-action="vender" data-id="${p.id}">Vender</button></div>` : ''}
@@ -4924,16 +4946,23 @@ PAGES['a-nuevo'] = () => `
       </div>
 
       ${camposAreaHtml('np')}
+      <div id="npLiqBox" class="liq-box" hidden>
+        <div class="form-row">
+          <div class="form-group"><label>¿Cuántas piezas son? *</label><input type="number" inputmode="numeric" min="1" step="1" id="npLiqPiezas" placeholder="Ej: 50"></div>
+          <div class="form-group"><label>¿Cuánto pagaste por todo el lote? (${DB.state.configuracion.moneda_simbolo})</label><input type="number" inputmode="decimal" min="0" step="0.01" id="npLiqTotal" placeholder="0.00"></div>
+        </div>
+      </div>
       <div class="form-group"><label>Nombre *</label><input id="npNombre" required placeholder="Ej: Bolsa Louis Vuitton" autocomplete="off"></div>
-      <div class="form-group"><label>Precio de venta (${DB.state.configuracion.moneda_simbolo}) *</label><input type="number" inputmode="decimal" step="0.01" id="npPrecio" required placeholder="0.00"></div>
-      <div class="form-group"><label>Clasificación</label><select id="npCategoria">${opcionesClasificacion('')}</select>
+      <div class="form-group"><label id="npPrecioLbl">Precio de venta (${DB.state.configuracion.moneda_simbolo}) *</label><input type="number" inputmode="decimal" step="0.01" id="npPrecio" required placeholder="0.00"></div>
+      <div class="liq-calc" id="npLiqCalc" hidden></div>
+      <div class="form-group" id="npGCat"><label>Clasificación</label><select id="npCategoria">${opcionesClasificacion('')}</select>
         <input id="npCategoriaNueva" placeholder="Nombre de la clasificación" hidden style="margin-top:8px;"></div>
-      <div class="form-group"><label>Descripción</label><textarea id="npDescripcion" rows="3" placeholder="Talla, color, estado, detalles…"></textarea></div>
+      <div class="form-group" id="npGDesc"><label>Descripción</label><textarea id="npDescripcion" rows="3" placeholder="Talla, color, estado, detalles…"></textarea></div>
 
       <details class="mas-opciones">
         <summary>Más opciones (costo, comisión, lugar…)<span class="chev">${icon('chevron')}</span></summary>
         <div class="form-row">
-          <div class="form-group"><label>Costo (${DB.state.configuracion.moneda_simbolo})</label><input type="number" inputmode="decimal" step="0.01" id="npCosto" placeholder="0.00"></div>
+          <div class="form-group" id="npGCosto"><label>Costo (${DB.state.configuracion.moneda_simbolo})</label><input type="number" inputmode="decimal" step="0.01" id="npCosto" placeholder="0.00"></div>
           <div class="form-group"><label>% Comisión para quien lo venda</label><input type="number" inputmode="decimal" step="0.01" id="npPorcentaje" value="${DB.state.configuracion.comision_default_porcentaje}"></div>
         </div>
         <div class="form-row">
@@ -6095,8 +6124,9 @@ async function renderCatalogoPublico(){
   const leerProductos = async ()=>{
     const base = 'codigo,nombre,descripcion,categoria,precio_venta,fotos,url_video';
     // Con la migración 22 llegan también el área, el tipo, las existencias y la fecha límite de "bajo pedido".
-    let r = await sb.from('vista_producto_publico').select(base + ',area_clave,area_nombre,area_modo,area_orden,area_color,area_icono,tipo,cantidad,disponible_hasta')
-      .eq('estado','en_inventario').order('codigo', { ascending:false });
+    const conAreas = base + ',area_clave,area_nombre,area_modo,area_orden,area_color,area_icono,tipo,cantidad,disponible_hasta';
+    let r = await sb.from('vista_producto_publico').select(conAreas + ',precio_antes').eq('estado','en_inventario').order('codigo', { ascending:false });
+    if(r.error && !esErrorDeRed(r.error.message)) r = await sb.from('vista_producto_publico').select(conAreas).eq('estado','en_inventario').order('codigo', { ascending:false });
     if(r.error && !esErrorDeRed(r.error.message)) r = await sb.from('vista_producto_publico').select(base).eq('estado','en_inventario').order('codigo', { ascending:false });
     if(r.error){
       // Sin señal: se muestra lo último que este teléfono alcanzó a ver.
@@ -6187,7 +6217,7 @@ async function renderCatalogoPublico(){
       <div class="sf-info">
         ${p.categoria||p.tipo?`<div class="sf-cat">${escHtml([p.tipo, p.categoria].filter(Boolean).join(' · '))}</div>`:''}
         <div class="sf-nombre">${escHtml(p.nombre)}</div>
-        <div class="sf-precio">Q ${Number(p.precio_venta).toFixed(2)}</div>
+        <div class="sf-precio">${precioPublicoHtml(p)}</div>
         ${pedidoLocalActivo(p.codigo) ? `<button type="button" class="sf-yapedido" data-mis>${icon('check')} Ya lo pediste · ver</button>` : ''}
         ${agotadoPublico(p) ? `<span class="sf-btn sec agotado-btn">Agotado por ahora</span>`
         : p.area_modo==='pedido' ? `<button type="button" class="sf-btn pedir" data-pedir>${icon('bookmark')} Pedir</button>`
@@ -6327,6 +6357,12 @@ async function renderCatalogoPublico(){
 function visiblePublico(p){
   if(p.area_modo === 'pedido') return !!p.disponible_hasta && new Date(p.disponible_hasta).getTime() > Date.now();
   return true;   // lo agotado SÍ se ve (marcado "Agotado"), para que el catálogo nunca parezca incompleto
+}
+// Liquidación: "Antes Q 350 · Q 200 −43 %"; si no bajó de precio, solo el precio.
+function precioPublicoHtml(p){
+  const ahora = Number(p.precio_venta) || 0, antes = Number(p.precio_antes) || 0;
+  if(antes > ahora && antes > 0) return `<span class="sf-antes">Q ${antes.toFixed(2)}</span>Q ${ahora.toFixed(2)}<span class="sf-desc">−${Math.round((1 - ahora / antes) * 100)} %</span>`;
+  return 'Q ' + ahora.toFixed(2);
 }
 function agotadoPublico(p){ return p.area_modo === 'cantidad' && (p.cantidad || 0) <= 0; }
 function infoAreaPublicaHtml(p){
@@ -6586,7 +6622,7 @@ function detalleCatalogo(p, ctx){
         ${fotos.length>1?`<div class="sf-dots" id="sfDots">${fotos.map((_,i)=>`<i class="${i?'':'on'}"></i>`).join('')}</div>`:''}` : ''}
       ${p.categoria?`<span class="sf-d-cat">${escHtml(p.categoria)}</span>`:''}
       <div class="sf-d-nombre">${escHtml(p.nombre)}</div>
-      <div class="sf-d-precio">Q ${Number(p.precio_venta).toFixed(2)}</div>
+      <div class="sf-d-precio">${precioPublicoHtml(p)}</div>
       ${infoAreaPublicaHtml(p)}
       ${p.descripcion?`<div class="sf-d-desc">${escHtml(p.descripcion)}</div>`:''}
       ${renderVideoEmbed(p.url_video)}
@@ -7211,6 +7247,9 @@ Arriba del catálogo hay un botón "Mi cuenta" con tres partes: Me interesaron (
 ## Cliente de una venta ya hecha
 Si se te olvidó poner el cliente al vender, tócalo después: en el producto vendido del Inventario (botón de las personitas o en "···"), en su ficha ("Asignar cliente"), al editar el producto ("Cliente de la venta") o en las listas de ventas, donde dice "Sin cliente". También sirve para cambiarlo si se eligió mal; si debía algo, la deuda pasa al cliente nuevo. La administradora lo hace en todas las ventas y cada vendedora en las suyas.
 
+## Liquidaciones
+Liquidación es un rubro propio, en rojo y primero en el catálogo. Para subir un lote rápido: Nuevo, elige el rubro Liquidación y llena fotos, nombre, cuántas piezas son, cuánto pagaste por todo el lote y el precio por pieza; el costo por pieza y la ganancia se calculan solos, y el lote queda como Caja de compra para ver cuánto llevas recuperado. Para rebajar algo que ya tienes: en el ··· del producto, "Pasar a liquidación" (si es por cantidad eliges cuántas piezas pasan); el catálogo muestra el precio de antes tachado y el descuento. "Regresar a su precio normal" lo devuelve como estaba. Cuando una liquidación se acaba, sale sola del catálogo.
+
 ## Corregir un abono
 Si registraste mal un abono, abre el historial del cliente: debajo de cada venta salen sus abonos con un lápiz. Si la venta se registró pagada de contado (sin abonos), el lápiz está junto a "Pagado" y ahí pones cuánto pagó en realidad. Ahí cambias el monto o lo borras, y la venta se recalcula sola (Pagado o lo que debe). Solo la administradora puede hacerlo. Las ventas ya pagadas y entregadas se guardan en "Ver las anteriores" para que la lista quede limpia; siguen contando en ganancias y reportes.
 
@@ -7603,6 +7642,53 @@ function modalHistorialCliente(cliente, verAnteriores){
     </div>`, 'lg');
   document.getElementById('hcEnlace').addEventListener('click', ()=>modalEnlaceCliente(cliente));
   document.getElementById('hcVerAnteriores')?.addEventListener('click', ()=>modalHistorialCliente(cliente, !verAnteriores));
+}
+// Precio de antes tachado (solo si de verdad bajó).
+function precioAntesHtml(p){ return p && p.precio_antes && Number(p.precio_antes) > Number(p.precio_venta) ? `<s class="precio-antes">${money(p.precio_antes)}</s> ` : ''; }
+function mensajeErrorLiquidacion(e){
+  if(/could not find the function|FALTA_RUBRO_LIQUIDACION/i.test(e)) return 'Falta correr en Supabase el SQL de la migración 26.';
+  if(/SIN_EXISTENCIAS/.test(e)) return 'no hay tantas piezas';
+  if(/PRODUCTO_NO_DISPONIBLE/.test(e)) return 'el producto ya no está disponible';
+  if(/YA_EN_LIQUIDACION/.test(e)) return 'ya está en liquidación';
+  if(/NO_SE_PUEDE_PEDIDO/.test(e)) return 'lo bajo pedido no se puede liquidar';
+  if(/NO_ES_LIQUIDACION/.test(e)) return 'este producto se creó directo en liquidación';
+  return traducirError(e);
+}
+// "Pasar a liquidación": precio nuevo y, si es por cantidad, cuántas piezas pasan.
+function modalPasarLiquidacion(p){
+  const antes = Number(p.precio_venta) || 0, porCant = DB.esPorCantidad(p), total = Number(p.cantidad) || 0;
+  openModal(`
+    <div class="modal-head"><div><div class="modal-title">Pasar a liquidación</div><div class="text-muted" style="font-size:13px;">${escHtml(p.nombre)} · ${escHtml(p.codigo)}</div></div><button class="icon-btn" onclick="closeModal()" aria-label="Cerrar">${icon('x')}</button></div>
+    <div class="modal-body">
+      <div class="form-group"><label>Precio de liquidación${porCant?' por pieza':''}</label><input type="number" inputmode="decimal" step="0.01" min="0" id="plPrecio" value="${(Math.round(antes * 0.7 * 100) / 100).toFixed(2)}"></div>
+      <div class="cp-rapidos">${[10,20,30,50].map(d=>`<button type="button" class="btn btn-secondary btn-sm" data-pl-desc="${d}">−${d} %</button>`).join('')}</div>
+      ${porCant ? `<div class="form-group mt-16"><label>¿Cuántas piezas pasan? (hay ${total})</label><input type="number" inputmode="numeric" step="1" min="1" max="${total}" id="plPiezas" value="${total}"></div>` : ''}
+      <div class="pl-vista" id="plVista"></div>
+    </div>
+    <div class="modal-foot"><button class="btn btn-secondary" onclick="closeModal()">Cancelar</button><button class="btn btn-primary" id="plGuardar">${icon('tag')} Pasar a liquidación</button></div>`);
+  const inp = document.getElementById('plPrecio');
+  const pintar = ()=>{
+    const nuevo = Number(inp.value) || 0, desc = antes > 0 ? Math.round((1 - nuevo / antes) * 100) : 0;
+    const piezas = porCant ? (parseInt(document.getElementById('plPiezas').value, 10) || 0) : 1;
+    document.getElementById('plVista').innerHTML = `<div class="pl-antes-ahora"><span>Antes <s>${money(antes)}</s></span><b>Ahora ${money(nuevo)}</b>${desc > 0 ? `<span class="badge badge-danger">−${desc} %</span>` : ''}</div>`
+      + (porCant && piezas < total && piezas > 0 ? `<div class="text-faint" style="font-size:12px;margin-top:6px;">Pasan ${piezas}; las otras ${total - piezas} se quedan en su rubro a ${money(antes)}.</div>` : '')
+      + (nuevo < (Number(p.costo) || 0) ? `<div class="aviso-info" style="background:var(--red-100);color:var(--red-700);">${icon('alert')} Ese precio es menor a lo que costó (${money(p.costo)}).</div>` : '');
+  };
+  inp.addEventListener('input', pintar);
+  document.getElementById('plPiezas')?.addEventListener('input', pintar);
+  document.querySelectorAll('[data-pl-desc]').forEach(b=>b.addEventListener('click', ()=>{ inp.value = (Math.round(antes * (100 - Number(b.dataset.plDesc))) / 100).toFixed(2); pintar(); }));
+  pintar();
+  document.getElementById('plGuardar').addEventListener('click', async ()=>{
+    const precio = Number(inp.value);
+    if(inp.value === '' || isNaN(precio) || precio < 0) return toast('Escribe el precio de liquidación', 'danger');
+    let piezas = null;
+    if(porCant){ piezas = parseInt(document.getElementById('plPiezas').value, 10); if(!piezas || piezas < 1 || piezas > total) return toast('Elige entre 1 y ' + total + ' piezas', 'danger'); }
+    const b = document.getElementById('plGuardar'); b.disabled = true;
+    const r = await DB.pasarALiquidacion(p.id, precio, piezas);
+    if(!r.ok){ b.disabled = false; return toast('No se pudo: ' + mensajeErrorLiquidacion(r.error), 'danger'); }
+    toast('Listo: ' + p.nombre + ' está en liquidación a ' + money(precio), 'success');
+    closeModal(); await refresh();
+  });
 }
 // Venta sin abonos (pagada de contado o sin pagar): se corrige cuánto pagó en total.
 function modalCorregirPago(ventaId, alTerminar){
@@ -8701,7 +8787,36 @@ function bindPageEvents(page){
   if(page==='a-bitacora') document.getElementById('btnBorrarBitacora')?.addEventListener('click', modalConfirmarBorrarBitacora);
   if(page==='a-nuevo'){
     enlazarClasificacionNueva('npCategoria','npCategoriaNueva');
-    enlazarCamposArea('np', null, modo=>{ if(modo!=='unico') document.querySelector('#formNuevoProducto .mas-opciones').open = true; });
+    // Liquidación: formulario corto (piezas, total del lote y precio); clasificación y descripción pasan a "Más opciones".
+    let esLiq = false;
+    const masOp = ()=>document.querySelector('#formNuevoProducto .mas-opciones');
+    const calcLiq = ()=>{
+      const caja = document.getElementById('npLiqCalc'); if(!esLiq){ caja.hidden = true; return; }
+      const piezas = parseInt(document.getElementById('npLiqPiezas').value, 10) || 0, total = Number(document.getElementById('npLiqTotal').value) || 0, precio = Number(document.getElementById('npPrecio').value) || 0;
+      const costo = piezas ? total / piezas : 0, gana = precio - costo;
+      caja.hidden = !(piezas && (total || precio));
+      caja.innerHTML = `<div><span>Cada pieza te costó</span><b>${money(costo)}</b></div>`
+        + (precio ? `<div><span>Ganas por pieza</span><b class="${gana < 0 ? 'rojo' : ''}">${money(gana)}</b></div><div><span>Si vendes todo</span><b class="${gana < 0 ? 'rojo' : ''}">${money(gana * piezas)}</b></div>` : '');
+    };
+    const modoLiq = activo=>{
+      esLiq = activo;
+      document.getElementById('npLiqBox').hidden = !activo;
+      document.getElementById('npCantBox').hidden = activo || document.getElementById('npCantBox').hidden;
+      document.getElementById('npGCosto').hidden = activo;
+      document.getElementById('npPrecioLbl').textContent = activo ? 'Precio de venta por pieza (' + DB.state.configuracion.moneda_simbolo + ') *' : 'Precio de venta (' + DB.state.configuracion.moneda_simbolo + ') *';
+      const det = masOp(), cat = document.getElementById('npGCat'), desc = document.getElementById('npGDesc'), lbl = document.getElementById('npPrecioLbl').closest('.form-group');
+      if(activo){ det.prepend(desc); det.prepend(cat); }
+      else if(cat.parentElement === det){ document.getElementById('npLiqCalc').after(cat); cat.after(desc); }
+      document.querySelector('#formNuevoProducto .np-guardar').innerHTML = activo ? icon('tag') + ' Publicar liquidación' : icon('check') + ' Guardar producto';
+      calcLiq();
+    };
+    enlazarCamposArea('np', null, (modo, area)=>{
+      const liq = !!area && area.clave === 'liquidacion';
+      if(liq !== esLiq) modoLiq(liq);
+      else if(liq) document.getElementById('npCantBox').hidden = true;
+      if(modo!=='unico' && !liq) masOp().open = true;
+    });
+    ['npLiqPiezas','npLiqTotal','npPrecio'].forEach(id=>document.getElementById(id).addEventListener('input', calcLiq));
     if(nuevoAreaClave && DB.hayAreas()){
       const a = DB.state.areas.find(x=>x.clave===nuevoAreaClave), sel = document.getElementById('npArea');
       if(a && sel){ sel.value = a.id; sel.dispatchEvent(new Event('change')); }
@@ -8755,9 +8870,18 @@ function bindPageEvents(page){
       const gastosPredefinidos = [...document.querySelectorAll('.np-gasto-check:checked')].map(chk=>chk.value);
       const campos = await leerCamposArea('np');
       if(campos._error){ toast(campos._error,'danger'); btn.disabled = false; btn.innerHTML = btnHtml; return; }
+      let costo = document.getElementById('npCosto').value || 0, cajaId = document.getElementById('npCaja').value || null;
+      if(esLiq){
+        const piezas = parseInt(document.getElementById('npLiqPiezas').value, 10), totalLote = Number(document.getElementById('npLiqTotal').value) || 0;
+        if(!piezas || piezas < 1){ toast('Escribe cuántas piezas son', 'danger'); btn.disabled = false; btn.innerHTML = btnHtml; return; }
+        campos.cantidad = piezas; campos.cantidad_minima = 0;
+        costo = Math.round(totalLote / piezas * 100) / 100;
+        // El lote queda como Caja de compra, para ver cuánto llevas recuperado de lo que pagaste.
+        if(totalLote > 0 && !cajaId){ const rc = await DB.crearCaja({ nombre:'Liquidación · ' + nombre, costo_total_pagado: totalLote }); if(rc.ok) cajaId = rc.data.id; }
+      }
       const res = await DB.crearProducto({ ...campos, precio_externa: (document.getElementById('npPrecioExt')||{}).value,
-        nombre, categoria: await leerClasificacion('npCategoria','npCategoriaNueva'), ubicacion_id: document.getElementById('npUbicacion').value||null, caja_id: document.getElementById('npCaja').value||null,
-        descripcion: document.getElementById('npDescripcion').value, costo: document.getElementById('npCosto').value || 0, precio_venta: precio,
+        nombre, categoria: await leerClasificacion('npCategoria','npCategoriaNueva'), ubicacion_id: document.getElementById('npUbicacion').value||null, caja_id: cajaId,
+        descripcion: document.getElementById('npDescripcion').value, costo, precio_venta: precio,
         porcentaje_ganancia: document.getElementById('npPorcentaje').value, url_video: urlVideo,
         etiquetas: document.getElementById('npEtiquetas').value, gastos_predefinidos: gastosPredefinidos
       }, []);
@@ -9097,6 +9221,14 @@ async function ejecutarAccion(btn){
   else if(action==='aprobar-dev'){ const r=await DB.resolverDevolucion(id,true); if(r.ok){ toast('Devolución aprobada','success'); await refresh(); } else toast('No se pudo: '+r.error,'danger'); }
   else if(action==='rechazar-dev'){ const r=await DB.resolverDevolucion(id,false); if(r.ok){ toast('Devolución rechazada'); await refresh(); } else toast('No se pudo: '+r.error,'danger'); }
   else if(action==='marcar-pago-cliente'){ modalAbonar(id); }
+  else if(action==='pasar-liquidacion'){ const prod = p(); if(prod) modalPasarLiquidacion(prod); }
+  else if(action==='quitar-liquidacion'){
+    const prod = p(); if(!prod) return;
+    if(!await confirmar('¿Regresar "' + prod.nombre + '" a su precio normal?\nVuelve a su rubro con su precio de antes (' + money(prod.precio_antes) + ').', { aceptar:'Regresar', peligro:false })) return;
+    const r = await DB.quitarLiquidacion(prod.id);
+    if(r.ok){ toast('Regresó a su precio normal', 'success'); await refresh(); }
+    else toast('No se pudo: ' + mensajeErrorLiquidacion(r.error), 'danger');
+  }
   else if(action==='corregir-pago-venta'){
     modalCorregirPago(id, ()=>{ const c = DB.state.clientes.find(x=>x.id===btn.dataset.cliente); if(c) modalHistorialCliente(c); });
   }
@@ -9288,7 +9420,7 @@ async function renderPublicPage(codigo){
     <div class="public-body">
       ${p.categoria?`<span class="sf-d-cat">${escHtml(p.categoria)}</span>`:''}
       <div class="flex-between" style="align-items:flex-start;gap:10px;"><div class="sf-d-nombre" style="margin-top:10px;">${escHtml(p.nombre)}</div>${p.estado!=='en_inventario'?`<span class="badge ${info.cls}" style="margin-top:12px;">${info.label}</span>`:''}</div>
-      <div class="sf-d-precio">Q ${Number(p.precio_venta).toFixed(2)}</div>
+      <div class="sf-d-precio">${precioPublicoHtml(p)}</div>
       ${infoAreaPublicaHtml(p)}
       ${p.descripcion?`<div class="sf-d-desc">${escHtml(p.descripcion)}</div>`:''}
       ${renderVideoEmbed(p.url_video)}

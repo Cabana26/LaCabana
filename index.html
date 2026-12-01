@@ -1505,7 +1505,7 @@ const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBh
 const sb = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
 // Cambia con cada entrega del index.html: sirve para saber si el celular tiene la versión nueva.
-const VERSION_PANEL = '20-nov-2026 · v28';
+const VERSION_PANEL = '1-dic-2026 · v29';
 const money = (n) => ((DB.state && DB.state.configuracion && DB.state.configuracion.moneda_simbolo) || 'Q') + ' ' + (Number(n)||0).toFixed(2);
 
 // configuracion llega como filas clave/valor/tipo; el resto del panel espera un objeto plano ya tipado
@@ -2919,11 +2919,33 @@ function esVideoSubido(url){
 function leerMetaVideo(file){
   return new Promise((res, rej)=>{
     const url = URL.createObjectURL(file), v = document.createElement('video');
+    let listo = false;
+    const fin = ()=>{ listo = true; clearTimeout(t); URL.revokeObjectURL(url); };
+    // Algunos Android nunca avisan si no pueden abrir el video: a los 10 s se da por no leído.
+    const t = setTimeout(()=>{ if(!listo){ fin(); rej(new Error('No se pudo leer el video')); } }, 10000);
     v.preload = 'metadata'; v.muted = true;
-    v.onloadedmetadata = ()=>{ const m = { duracion: isFinite(v.duration) ? v.duration : 0, ancho: v.videoWidth, alto: v.videoHeight }; URL.revokeObjectURL(url); res(m); };
-    v.onerror = ()=>{ URL.revokeObjectURL(url); rej(new Error('No se pudo leer el video')); };
+    v.onloadedmetadata = ()=>{ if(listo) return; const m = { duracion: isFinite(v.duration) ? v.duration : 0, ancho: v.videoWidth, alto: v.videoHeight }; fin(); res(m); };
+    v.onerror = ()=>{ if(listo) return; fin(); rej(new Error('No se pudo leer el video')); };
     v.src = url;
   });
+}
+// En Android el archivo elegido (sobre todo el que se graba con la cámara) puede dejar de poderse
+// leer al rato; se copia a la memoria del teléfono apenas se elige.
+async function fijarArchivo(f){
+  try{ const b = await f.arrayBuffer(); return new File([b], f.name || 'video.mp4', { type: f.type || 'video/mp4', lastModified: f.lastModified }); }
+  catch(e){ return f; }
+}
+// Revisa el video al elegirlo. Si el teléfono no lo puede abrir para medirlo, igual se acepta
+// (se sube tal cual) mientras no pase del peso máximo. Devuelve el archivo listo o null.
+async function revisarVideoElegido(f0){
+  const f = await fijarArchivo(f0), mb = f.size / 1048576;
+  try{
+    const meta = await leerMetaVideo(f);
+    if(meta.duracion > VIDEO_MAX_SEG){ toast('El video dura ' + Math.round(meta.duracion) + ' s y el máximo es ' + VIDEO_MAX_SEG + '. Recórtalo en tu galería.', 'danger'); return null; }
+  }catch(err){
+    if(mb > VIDEO_MAX_MB){ toast('El video pesa ' + Math.round(mb) + ' MB y el máximo es ' + VIDEO_MAX_MB + '. Prueba con uno más corto.', 'danger'); return null; }
+  }
+  return f;
 }
 function elegirMimeVideo(){
   if(!window.MediaRecorder) return null;
@@ -2969,16 +2991,18 @@ function comprimirVideo(file, meta, onProgreso){
 }
 // Revisa el video y lo deja listo para subir: { blob, mime, ext }. Lanza un Error con un mensaje claro.
 async function prepararVideo(file, onProgreso){
-  const meta = await leerMetaVideo(file);
-  if(meta.duracion > VIDEO_MAX_SEG) throw Object.assign(new Error('El video dura ' + Math.round(meta.duracion) + ' segundos y el máximo es ' + VIDEO_MAX_SEG + '. Recórtalo en tu galería.'), { claro:true });
+  let meta = null;
+  try{ meta = await leerMetaVideo(file); }catch(e){ meta = null; }
+  if(meta && meta.duracion > VIDEO_MAX_SEG) throw Object.assign(new Error('El video dura ' + Math.round(meta.duracion) + ' segundos y el máximo es ' + VIDEO_MAX_SEG + '. Recórtalo en tu galería.'), { claro:true });
   const mb = file.size / 1048576;
-  if(mb > VIDEO_OBJETIVO_MB || Math.min(meta.ancho, meta.alto) > 720){
+  if(meta && (mb > VIDEO_OBJETIVO_MB || Math.min(meta.ancho, meta.alto) > 720)){
     try{
       const r = await comprimirVideo(file, meta, onProgreso);
       if(r && r.blob.size < file.size) return r;
     }catch(e){ /* si no se puede comprimir, se intenta subir tal cual */ }
   }
   if(mb > VIDEO_MAX_MB) throw Object.assign(new Error('El video pesa ' + Math.round(mb) + ' MB y el máximo es ' + VIDEO_MAX_MB + '. Prueba con uno más corto.'), { claro:true });
+  if(!file.size) throw Object.assign(new Error('El video quedó vacío. Vuelve a elegirlo de tu galería.'), { claro:true });
   const ext = (file.name.match(/\.([a-z0-9]+)$/i) || [,'mp4'])[1].toLowerCase();
   return { blob:file, mime:file.type || 'video/mp4', ext };
 }
@@ -6784,11 +6808,8 @@ function modalEditarProducto(p){
   };
   document.getElementById('epCambiarVideo').addEventListener('click', ()=>document.getElementById('epVideoArchivo').click());
   document.getElementById('epVideoArchivo').addEventListener('change', async e=>{
-    const f = e.target.files[0]; e.target.value = ''; if(!f) return;
-    try{
-      const meta = await leerMetaVideo(f);
-      if(meta.duracion > VIDEO_MAX_SEG) return toast('El video dura ' + Math.round(meta.duracion) + ' s y el máximo es ' + VIDEO_MAX_SEG + '. Recórtalo en tu galería.', 'danger');
-    }catch(err){ return toast(err.message, 'danger'); }
+    const f0 = e.target.files[0]; e.target.value = ''; if(!f0) return;
+    const f = await revisarVideoElegido(f0); if(!f) return;
     videoNuevo = f; quitarVideo = false; pintarVideoNuevo();
   });
   document.getElementById('epQuitarVideo')?.addEventListener('click', ev=>{
@@ -8831,11 +8852,8 @@ function bindPageEvents(page){
       caja.querySelector('.vc-x').addEventListener('click', ()=>{ videoBuffer = null; pintarVideo(); });
     };
     const elegirVideo = async e=>{
-      const f = e.target.files[0]; e.target.value = ''; if(!f) return;
-      try{
-        const meta = await leerMetaVideo(f);
-        if(meta.duracion > VIDEO_MAX_SEG) return toast('El video dura ' + Math.round(meta.duracion) + ' s y el máximo es ' + VIDEO_MAX_SEG + '. Recórtalo en tu galería.', 'danger');
-      }catch(err){ return toast(err.message, 'danger'); }
+      const f0 = e.target.files[0]; e.target.value = ''; if(!f0) return;
+      const f = await revisarVideoElegido(f0); if(!f) return;
       videoBuffer = f; pintarVideo();
     };
     document.getElementById('npBtnVideo').addEventListener('click', ()=>document.getElementById('npVideoGal').click());

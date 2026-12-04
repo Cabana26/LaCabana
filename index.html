@@ -1201,6 +1201,11 @@ tr.entrega-pend td{background:var(--red-100);}
 .hc-abono b{font-variant-numeric:tabular-nums;}
 .hc-abono .icon-btn{width:36px;height:36px;flex-shrink:0;}
 .hc-ver{display:flex;margin:12px auto 0;}
+.np-fallo-btns{display:flex;flex-wrap:wrap;gap:8px;}
+.pc-photo.subiendo{color:var(--sage-700);}
+.pc-photo.subiendo svg{animation:girar 1.4s linear infinite;}
+@media (prefers-reduced-motion:reduce){.pc-photo.subiendo svg{animation:none;}}
+.np-en-cola{margin-top:14px;text-align:left;}
 .hc-der .icon-btn{width:36px;height:36px;flex-shrink:0;}
 .cp-rapidos{display:flex;flex-wrap:wrap;gap:8px;}
 .precio-antes{font-size:.78em;font-weight:600;color:var(--color-text-faint);margin-right:2px;}
@@ -1505,7 +1510,7 @@ const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBh
 const sb = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
 // Cambia con cada entrega del index.html: sirve para saber si el celular tiene la versión nueva.
-const VERSION_PANEL = '1-dic-2026 · v29';
+const VERSION_PANEL = '3-dic-2026 · v31';
 const money = (n) => ((DB.state && DB.state.configuracion && DB.state.configuracion.moneda_simbolo) || 'Q') + ' ' + (Number(n)||0).toFixed(2);
 
 // configuracion llega como filas clave/valor/tipo; el resto del panel espera un objeto plano ya tipado
@@ -1888,23 +1893,30 @@ const DB = {
   async subirFotos(productoId, fase, archivos, onProgreso){
     const existentes = this.fotosDe(productoId, fase).length;
     const fmt = formatoFoto();
-    let hechas = 0, buenas = 0, lento = false;
+    let hechas = 0, buenas = 0, lento = false, encoladas = 0;
     const fallidas = [];
-    this.fotosFallidas = []; this.ultimoErrorFoto = '';
+    this.fotosFallidas = []; this.ultimoErrorFoto = ''; this.fotosEncoladas = 0;
     await refrescarSesion();
     const subir = async (archivo, i)=>{
       try{
         let proc;
-        try{ proc = await procesarFoto(archivo); }catch(e){ throw new Error('No se pudo leer la foto'); }
+        try{ proc = await procesarFoto(archivo); }
+        catch(e){ throw new Error(esHeic(archivo) ? 'la foto está en formato HEIC; en la cámara elige JPG o mándala primero por WhatsApp' : 'la foto no se pudo abrir; toca «Elegir otra vez»'); }
         const base = productoId + '/' + fase + '-' + (existentes+i+1) + '-' + Date.now();
         const opts = { contentType: fmt.mime, cacheControl: '31536000', upsert: true };
-        await conReintentos(async ()=>{
-          const [up] = await conTiempo(Promise.all([
-            sb.storage.from('productos-fotos').upload(base + '.' + fmt.ext, proc.grande, opts),
-            sb.storage.from('productos-fotos').upload(base + '-t.' + fmt.ext, proc.mini, opts)
-          ]), 60000, 'Se tardó demasiado (señal débil)');
-          if(up.error) throw new Error(up.error.message);
-        });
+        try{
+          await conReintentos(async ()=>{
+            const [up] = await conTiempo(Promise.all([
+              sb.storage.from('productos-fotos').upload(base + '.' + fmt.ext, proc.grande, opts),
+              sb.storage.from('productos-fotos').upload(base + '-t.' + fmt.ext, proc.mini, opts)
+            ]), 60000, 'Se tardó demasiado (señal débil)');
+            if(up.error) throw new Error(up.error.message);
+          }, 2);
+        }catch(e){
+          // Señal débil: la foto ya preparada se guarda en el teléfono y se termina de subir sola.
+          if(esFalloDeSenal(e)){ await subidas.agregar({ tipo:'foto', productoId, fase, base, grande:proc.grande, mini:proc.mini, mime:fmt.mime, ext:fmt.ext }); encoladas++; lento = true; return; }
+          throw e;
+        }
         const { data:pub } = sb.storage.from('productos-fotos').getPublicUrl(base + '.' + fmt.ext);
         await conReintentos(async ()=>{
           const r = await sb.from('fotos_producto').insert({ producto_id:productoId, url_foto:pub.publicUrl, fase, orden: existentes+i+1, uploaded_by_id:this.currentUser().id });
@@ -1922,7 +1934,7 @@ const DB = {
         const [a,i] = cola.shift(); await subir(a,i);
       }
     }));
-    this.fotosFallidas = fallidas;
+    this.fotosFallidas = fallidas; this.fotosEncoladas = encoladas;
     return buenas;
   },
   // --- Videos subidos
@@ -1941,16 +1953,21 @@ const DB = {
     await sb.storage.from('productos-fotos').remove([decodeURIComponent(url.slice(idx + marcador.length).split('?')[0])]);
   },
   // Prepara (comprime si hace falta), sube y deja el video en el producto; quita el anterior si lo había.
+  // El video se sube por partes: si la señal se corta, sigue donde iba. Si de plano no hay
+  // señal suficiente, queda guardado en el teléfono y se termina de subir solo después.
   async subirVideoProducto(productoId, archivo, onPrep, onSubiendo, urlAnterior){
+    let estado = null;
     try{
       const prep = await prepararVideo(archivo, onPrep);
-      if(onSubiendo) onSubiendo();
-      const url = await this.subirVideo(productoId, prep);
-      const { error } = await sb.from('productos').update({ url_video:url }).eq('id', productoId);
-      if(error){ await this.borrarVideoSubido(url); throw new Error(error.message); }
-      if(urlAnterior) await this.borrarVideoSubido(urlAnterior);
+      if(onSubiendo) onSubiendo(0);
+      estado = { tipo:'video', productoId, blob:prep.blob, mime:prep.mime, ext:prep.ext, ruta: productoId + '/video-' + Date.now() + '.' + prep.ext, urlAnterior: urlAnterior || null, tusUrl:null };
+      const url = await subirPorPartes(estado, p=>{ if(onSubiendo) onSubiendo(p); });
+      await ponerVideoEnProducto(estado, url);
       return { ok:true, url };
-    }catch(e){ return { ok:false, error: e.claro ? e.message : mensajeErrorFoto(e) }; }
+    }catch(e){
+      if(estado && esFalloDeSenal(e)){ await subidas.agregar(estado); return { ok:true, enCola:true }; }
+      return { ok:false, error: e.claro ? e.message : mensajeErrorFoto(e) };
+    }
   },
   async espacioUsado(){
     const { data, error } = await sb.rpc('fn_espacio_usado');
@@ -2698,11 +2715,16 @@ function verFallosCola(){
 function horaCorta(t){ return new Date(t).toLocaleTimeString('es-GT', { hour:'numeric', minute:'2-digit' }); }
 function pintarBandaConexion(){
   const b = document.getElementById('bandaRed'); if(!b) return;
-  const n = cola.items.length, pend = n ? ' · ' + n + (n===1 ? ' cambio por enviar' : ' cambios por enviar') : '';
+  const n = cola.items.length, up = typeof subidas !== 'undefined' ? subidas.texto() : '';
+  const pend = (n ? ' · ' + n + (n===1 ? ' cambio por enviar' : ' cambios por enviar') : '') + (up ? ' · ' + up + ' por subir' : '');
   let html = '', clase = '';
   if(cola.fallos.length){ clase = 'fallo'; html = `${icon('alert')}<span>${cola.fallos.length === 1 ? 'Algo no se pudo enviar' : cola.fallos.length + ' cosas no se pudieron enviar'}</span><button type="button" class="btn btn-sm btn-secondary" onclick="verFallosCola()">Ver</button>`; }
   else if(DB.sinConexion){ clase = 'sin'; html = `${icon('wifiOff')}<span>Sin conexión${DB.copiaDe ? ' · datos de las ' + horaCorta(DB.copiaDe) : ''}${pend}</span>`; }
   else if(n){ clase = 'enviando'; html = `${icon('refresh')}<span>Enviando ${n === 1 ? '1 cambio' : n + ' cambios'} anotados sin señal…</span>`; }
+  else if(up){
+    const v = subidas.lista.find(x=>x.tipo==='video' && x.avance);
+    clase = 'enviando'; html = `${icon('refresh')}<span>Subiendo ${up}${v ? ' (' + Math.round(v.avance * 100) + ' %)' : ''}… puedes seguir trabajando</span>`;
+  }
   b.className = 'banda-red ' + clase; b.hidden = !html; if(html) b.innerHTML = html;
 }
 function sesionVencida(){
@@ -2897,13 +2919,155 @@ async function conReintentos(tarea, intentos){
   }
   throw ultimo;
 }
+// ¿El teléfono avisa que la señal es mala (3G o menos, o ahorro de datos)?
+function senalDebil(){
+  const c = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+  return !!c && (c.saveData || /(^|-)2g|3g/.test(c.effectiveType || ''));
+}
+function esFalloDeSenal(e){
+  const m = String((e && e.message) || e || '');
+  return sinInternet() || /failed to fetch|network|load failed|fetch failed|tard[oó]|timeout|se cort[oó]|aborted|err_/i.test(m);
+}
+// Subida por partes (protocolo "tus" de Supabase): partes de 6 MB; si una se corta,
+// se pregunta en qué parte quedó y se sigue desde ahí.
+const PARTE_SUBIDA = 6 * 1024 * 1024;
+async function subirPorPartes(estado, onProgreso){
+  await refrescarSesion();
+  const { data } = await sb.auth.getSession();
+  const token = (data && data.session && data.session.access_token) || SUPABASE_ANON_KEY;
+  const base = { 'Tus-Resumable':'1.0.0', authorization:'Bearer ' + token, apikey:SUPABASE_ANON_KEY };
+  const b64 = t=>btoa(unescape(encodeURIComponent(t)));
+  const blob = estado.blob, total = blob.size;
+  const dondeQuedo = async ()=>{
+    const h = await conTiempo(fetch(estado.tusUrl, { method:'HEAD', headers:base }), 20000, 'Se tardó demasiado (señal débil)');
+    if(!h.ok) return null;
+    return Number(h.headers.get('Upload-Offset')) || 0;
+  };
+  let offset = 0;
+  if(estado.tusUrl){ const o = await dondeQuedo(); if(o === null) estado.tusUrl = null; else offset = o; }
+  if(!estado.tusUrl){
+    const r = await conTiempo(fetch(SUPABASE_URL + '/storage/v1/upload/resumable', { method:'POST', headers:{ ...base, 'x-upsert':'true', 'Upload-Length':String(total),
+      'Upload-Metadata':'bucketName ' + b64('productos-fotos') + ',objectName ' + b64(estado.ruta) + ',contentType ' + b64(estado.mime) + ',cacheControl ' + b64('31536000') } }), 30000, 'Se tardó demasiado (señal débil)');
+    if(!r.ok){ const t = await r.text().catch(()=>''); throw Object.assign(new Error('No se pudo empezar a subir el video (' + r.status + ') ' + t.slice(0, 60)), { claro:true }); }
+    const loc = r.headers.get('Location'); if(!loc) throw new Error('Se cortó la subida');
+    estado.tusUrl = /^https?:/.test(loc) ? loc : SUPABASE_URL + loc; offset = 0;
+    if(estado.id) await almacenSubidas.poner(estado);
+  }
+  let fallosSeguidos = 0;
+  while(offset < total){
+    const parte = blob.slice(offset, Math.min(total, offset + PARTE_SUBIDA));
+    try{
+      await esperarInternet();
+      const r = await conTiempo(fetch(estado.tusUrl, { method:'PATCH', headers:{ ...base, 'Content-Type':'application/offset+octet-stream', 'Upload-Offset':String(offset) }, body:parte }), 150000, 'Se tardó demasiado (señal débil)');
+      if(r.status === 409){ const o = await dondeQuedo(); if(o !== null) offset = o; continue; }
+      if(!r.ok) throw new Error('Se cortó la subida (' + r.status + ')');
+      offset = Number(r.headers.get('Upload-Offset')) || (offset + parte.size);
+      fallosSeguidos = 0;
+      if(onProgreso) onProgreso(offset / total);
+    }catch(e){
+      if(++fallosSeguidos >= 4) throw e;
+      await dormir(2000 * fallosSeguidos * fallosSeguidos);
+      try{ const o = await dondeQuedo(); if(o !== null) offset = o; }catch(_){}
+    }
+  }
+  return sb.storage.from('productos-fotos').getPublicUrl(estado.ruta).data.publicUrl;
+}
+async function ponerVideoEnProducto(estado, url){
+  const { data, error } = await sb.from('productos').update({ url_video:url }).eq('id', estado.productoId).select('id');
+  if(error){ await DB.borrarVideoSubido(url); throw new Error(error.message); }
+  if(!data || !data.length){ await DB.borrarVideoSubido(url); throw Object.assign(new Error('El producto ya no existe'), { descartar:true }); }
+  if(estado.urlAnterior) await DB.borrarVideoSubido(estado.urlAnterior);
+}
+// Foto que se quedó guardada: se sube y se le busca el siguiente lugar libre en el producto.
+async function subirFotoGuardada(it){
+  if(DB.state && !DB.state.productos.some(p=>p.id===it.productoId)) throw Object.assign(new Error('El producto ya no existe'), { descartar:true });
+  const opts = { contentType: it.mime, cacheControl: '31536000', upsert: true };
+  const [up] = await conTiempo(Promise.all([
+    sb.storage.from('productos-fotos').upload(it.base + '.' + it.ext, it.grande, opts),
+    sb.storage.from('productos-fotos').upload(it.base + '-t.' + it.ext, it.mini, opts)
+  ]), 90000, 'Se tardó demasiado (señal débil)');
+  if(up.error) throw new Error(up.error.message);
+  const url = sb.storage.from('productos-fotos').getPublicUrl(it.base + '.' + it.ext).data.publicUrl;
+  const { data:ya } = await sb.from('fotos_producto').select('orden,url_foto').eq('producto_id', it.productoId).eq('fase', it.fase);
+  if((ya || []).some(f=>f.url_foto === url)) return;
+  const usados = new Set((ya || []).map(f=>f.orden));
+  const orden = [1,2,3,4,5].find(o=>!usados.has(o));
+  if(!orden){ await sb.storage.from('productos-fotos').remove([it.base + '.' + it.ext, it.base + '-t.' + it.ext]); throw Object.assign(new Error('Ya tiene 5 fotos'), { descartar:true }); }
+  const r = await sb.from('fotos_producto').insert({ producto_id:it.productoId, url_foto:url, fase:it.fase, orden, uploaded_by_id:DB.authUserId });
+  if(r.error){ if(/foreign key|violates/i.test(r.error.message)) throw Object.assign(new Error(r.error.message), { descartar:true }); throw new Error(r.error.message); }
+}
+// Lo que no alcanzó a subir con la señal que había. Vive en el teléfono (IndexedDB), así que
+// sigue ahí aunque se cierre la app, y se manda solo apenas hay señal.
+const almacenSubidas = {
+  _db: null,
+  abrir(){
+    if(!this._db) this._db = new Promise((res, rej)=>{
+      const r = indexedDB.open('cabana-subidas', 1);
+      r.onupgradeneeded = ()=>r.result.createObjectStore('items', { keyPath:'id' });
+      r.onsuccess = ()=>res(r.result); r.onerror = ()=>rej(r.error);
+    });
+    return this._db;
+  },
+  async todos(){
+    try{ const db = await this.abrir(); return await new Promise(res=>{ const q = db.transaction('items').objectStore('items').getAll(); q.onsuccess = ()=>res(q.result || []); q.onerror = ()=>res([]); }); }
+    catch(e){ return []; }
+  },
+  async escribir(fn){
+    try{ const db = await this.abrir(); await new Promise(res=>{ const t = db.transaction('items', 'readwrite'); fn(t.objectStore('items')); t.oncomplete = t.onerror = t.onabort = res; }); }catch(e){}
+  },
+  poner(it){ return this.escribir(st=>st.put(it)); },
+  quitar(id){ return this.escribir(st=>st.delete(id)); }
+};
+const subidas = {
+  lista: [], corriendo: false, t: null,
+  async cargar(){ this.lista = (await almacenSubidas.todos()).filter(x=>x.usuario===DB.authUserId).sort((a,b)=>a.creado-b.creado); pintarBandaConexion(); this.programar(2000); },
+  de(productoId){ return this.lista.filter(x=>x.productoId===productoId); },
+  texto(){
+    const f = this.lista.filter(x=>x.tipo==='foto').length, v = this.lista.filter(x=>x.tipo==='video').length;
+    return [f ? f + (f===1 ? ' foto' : ' fotos') : '', v ? v + (v===1 ? ' video' : ' videos') : ''].filter(Boolean).join(' y ');
+  },
+  async agregar(it){
+    Object.assign(it, { id: 'up-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7), usuario: DB.authUserId, creado: Date.now(), intentos: 0 });
+    await almacenSubidas.poner(it);
+    this.lista.push(it); pintarBandaConexion(); this.programar(8000);
+  },
+  programar(ms){ clearTimeout(this.t); if(this.lista.length) this.t = setTimeout(()=>this.procesar(), ms); },
+  async procesar(){
+    if(this.corriendo || !this.lista.length || !DB.authUserId) return;
+    if(sinInternet()){ this.programar(20000); return; }
+    this.corriendo = true; pintarBandaConexion();
+    let subidasBien = 0;
+    try{
+      for(const it of this.lista.slice()){
+        if(sinInternet()) break;
+        try{
+          if(it.tipo === 'foto') await subirFotoGuardada(it);
+          else await ponerVideoEnProducto(it, await subirPorPartes(it, p=>{ it.avance = p; pintarBandaConexion(); }));
+          subidasBien++;
+        }catch(e){
+          if(!(e && e.descartar)){ it.intentos++; it.ultimoError = mensajeErrorFoto(e); await almacenSubidas.poner(it); break; }
+        }
+        await almacenSubidas.quitar(it.id);
+        this.lista = this.lista.filter(x=>x !== it);
+      }
+    } finally { this.corriendo = false; pintarBandaConexion(); }
+    if(subidasBien){
+      await DB.fetchAll(); refreshBadges();
+      if(currentPage && !paginaOcupada()) navigate(currentPage);
+      if(!this.lista.length) toast('Listo: se terminó de subir lo que estaba pendiente', 'success');
+    }
+    if(this.lista.length){ const n = Math.min(8, this.lista[0].intentos || 0); this.programar(Math.min(120000, 10000 * Math.pow(1.6, n))); }
+  }
+};
+window.addEventListener('online', ()=>subidas.programar(1500));
+document.addEventListener('visibilitychange', ()=>{ if(!document.hidden) subidas.programar(2500); });
 // La sesión puede haberse vencido con la app en segundo plano: se renueva antes de subir.
 async function refrescarSesion(){ try{ await sb.auth.getSession(); }catch(e){} }
 function mensajeErrorFoto(e){
   const m = String((e && e.message) || e || '');
   if(/failed to fetch|network|load failed|tardó/i.test(m)) return 'Sin señal suficiente';
   if(/jwt|token|expired|401|403/i.test(m)) return 'La sesión venció: sal y vuelve a entrar';
-  return m.slice(0, 80);
+  return m.slice(0, 120);
 }
 
 // ---------------------------------------------------------------------
@@ -2929,12 +3093,27 @@ function leerMetaVideo(file){
     v.src = url;
   });
 }
-// En Android el archivo elegido (sobre todo el que se graba con la cámara) puede dejar de poderse
-// leer al rato; se copia a la memoria del teléfono apenas se elige.
-async function fijarArchivo(f){
-  try{ const b = await f.arrayBuffer(); return new File([b], f.name || 'video.mp4', { type: f.type || 'video/mp4', lastModified: f.lastModified }); }
-  catch(e){ return f; }
+// En Android lo que se elige de la galería o se toma con la cámara puede dejar de poderse leer
+// al rato (sobre todo si el teléfono pasó a otra app). Por eso, en el mismo instante en que se
+// elige cualquier foto o video, se copia a la memoria y después siempre se usa esa copia.
+const copiasArchivo = new WeakMap();
+document.addEventListener('change', e=>{
+  const inp = e.target;
+  if(!(inp instanceof HTMLInputElement) || inp.type !== 'file' || !inp.files) return;
+  [...inp.files].forEach(f=>{
+    if(copiasArchivo.has(f)) return;
+    copiasArchivo.set(f, f.arrayBuffer()
+      .then(b=>new File([b], f.name || 'archivo', { type: f.type || '', lastModified: f.lastModified }))
+      .catch(()=>f));
+  });
+}, true);
+async function archivoListo(f){
+  if(!f) return f;
+  const copia = copiasArchivo.get(f);
+  return copia ? await copia : f;
 }
+const fijarArchivo = archivoListo;
+function esHeic(f){ return /hei[cf]/i.test((f && f.type) || '') || /\.hei[cf]$/i.test((f && f.name) || ''); }
 // Revisa el video al elegirlo. Si el teléfono no lo puede abrir para medirlo, igual se acepta
 // (se sube tal cual) mientras no pase del peso máximo. Devuelve el archivo listo o null.
 async function revisarVideoElegido(f0){
@@ -2952,7 +3131,8 @@ function elegirMimeVideo(){
   return ['video/mp4;codecs=avc1.42E01E,mp4a.40.2', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'].find(t=>MediaRecorder.isTypeSupported(t)) || null;
 }
 // Reproduce el video en silencio y lo vuelve a grabar a 720p y ~2 Mbps.
-function comprimirVideo(file, meta, onProgreso){
+function comprimirVideo(file, meta, onProgreso, lado, bps){
+  lado = lado || 720; bps = bps || 2000000;
   return new Promise((resolve, reject)=>{
     const mime = elegirMimeVideo();
     if(!mime || !HTMLCanvasElement.prototype.captureStream) return reject(new Error('NO_SOPORTADO'));
@@ -2962,7 +3142,7 @@ function comprimirVideo(file, meta, onProgreso){
     const limpiar = ()=>{ detenido = true; URL.revokeObjectURL(url); try{ v.pause(); }catch(e){} v.removeAttribute('src'); try{ v.load(); }catch(e){} };
     v.onerror = ()=>{ limpiar(); reject(new Error('No se pudo leer el video')); };
     v.onloadedmetadata = ()=>{
-      const escala = Math.min(1, 720 / Math.min(v.videoWidth, v.videoHeight));
+      const escala = Math.min(1, lado / Math.min(v.videoWidth, v.videoHeight));
       const W = Math.max(2, Math.round(v.videoWidth * escala / 2) * 2), H = Math.max(2, Math.round(v.videoHeight * escala / 2) * 2);
       const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
       const ctx = cv.getContext('2d'), salida = cv.captureStream(30);
@@ -2970,7 +3150,7 @@ function comprimirVideo(file, meta, onProgreso){
         const cap = v.captureStream ? v.captureStream() : (v.mozCaptureStream ? v.mozCaptureStream() : null);
         if(cap) cap.getAudioTracks().forEach(t=>salida.addTrack(t));
       }catch(e){}
-      try{ rec = new MediaRecorder(salida, { mimeType:mime, videoBitsPerSecond:2000000, audioBitsPerSecond:96000 }); }
+      try{ rec = new MediaRecorder(salida, { mimeType:mime, videoBitsPerSecond:bps, audioBitsPerSecond:96000 }); }
       catch(e){ limpiar(); return reject(e); }
       const partes = [], tipo = mime.split(';')[0];
       rec.ondataavailable = e=>{ if(e.data && e.data.size) partes.push(e.data); };
@@ -2991,13 +3171,15 @@ function comprimirVideo(file, meta, onProgreso){
 }
 // Revisa el video y lo deja listo para subir: { blob, mime, ext }. Lanza un Error con un mensaje claro.
 async function prepararVideo(file, onProgreso){
+  file = await archivoListo(file);
   let meta = null;
   try{ meta = await leerMetaVideo(file); }catch(e){ meta = null; }
   if(meta && meta.duracion > VIDEO_MAX_SEG) throw Object.assign(new Error('El video dura ' + Math.round(meta.duracion) + ' segundos y el máximo es ' + VIDEO_MAX_SEG + '. Recórtalo en tu galería.'), { claro:true });
   const mb = file.size / 1048576;
-  if(meta && (mb > VIDEO_OBJETIVO_MB || Math.min(meta.ancho, meta.alto) > 720)){
+  const debil = senalDebil();
+  if(meta && (mb > (debil ? 4 : VIDEO_OBJETIVO_MB) || Math.min(meta.ancho, meta.alto) > (debil ? 480 : 720))){
     try{
-      const r = await comprimirVideo(file, meta, onProgreso);
+      const r = await comprimirVideo(file, meta, onProgreso, debil ? 480 : 720, debil ? 900000 : 2000000);
       if(r && r.blob.size < file.size) return r;
     }catch(e){ /* si no se puede comprimir, se intenta subir tal cual */ }
   }
@@ -3035,6 +3217,7 @@ function cargarCropper(){
 function recortarFoto(file){
   return new Promise(async resolve=>{
     try{ await cargarCropper(); }catch(e){ toast(e.message, 'danger'); return resolve(null); }
+    file = await archivoListo(file);
     const url = URL.createObjectURL(file);
     const ov = document.createElement('div'); ov.className = 'crop-overlay';
     ov.innerHTML = `
@@ -3113,8 +3296,10 @@ function abrirFichaPorCodigo(codigo){
 }
 
 async function procesarFoto(file){
+  file = await archivoListo(file);
   const bmp = await cargarBitmapFoto(file);
-  const [grande, mini] = await Promise.all([redimensionarABlob(bmp, 1080, 0.72), redimensionarABlob(bmp, 480, 0.7)]);
+  const debil = senalDebil();
+  const [grande, mini] = await Promise.all([redimensionarABlob(bmp, debil ? 800 : 1080, debil ? 0.62 : 0.72), redimensionarABlob(bmp, debil ? 360 : 480, debil ? 0.6 : 0.7)]);
   if(bmp.close) bmp.close();
   return { grande, mini };
 }
@@ -4126,7 +4311,7 @@ function productCardSimple(p, opts){
     : DB.modoDe(p)==='pedido' && p.disponible_hasta ? `<div class="pcs-linea">${cuentaRegresivaPedido(p)}</div>` : '';
   return `<div class="product-card pc-simple${pend?' entrega-pend':''}${conRubro?' con-rubro':''}" data-id="${p.id}"${conRubro?` style="${rubroEstilo(rubro)}"`:''}>
     <div class="pc-info" data-action="ver" data-id="${p.id}">
-      <div class="pc-photo${foto?'':' vacia'}">${foto?imgMini(foto.url_foto, escHtml(p.nombre)):icon('crate')+'<span>Sin foto</span>'}
+      <div class="pc-photo${foto?'':' vacia'}${!foto && subidas.de(p.id).some(x=>x.tipo==='foto') ? ' subiendo' : ''}">${foto?imgMini(foto.url_foto, escHtml(p.nombre)):(subidas.de(p.id).some(x=>x.tipo==='foto') ? icon('refresh')+'<span>Subiendo foto…</span>' : icon('crate')+'<span>Sin foto</span>')}
         <span class="badge ${info.cls} pc-badge">${info.label}</span>
         <button type="button" class="pc-more" data-action="mas-producto" data-id="${p.id}" aria-label="Más opciones">${icon('dots')}</button></div>
       <div class="pc-text"><div class="name">${escHtml(p.nombre)}</div><span class="price">${precioAntesHtml(p)}${money(p.precio_venta)}</span>${linea}</div>
@@ -6064,7 +6249,13 @@ function modalProductoCreado(prod, fotos, video){
       ${hay?`<div id="npProgreso" class="mt-16"><div class="progress-bar"><span id="npProgresoBarra"></span></div><div class="text-muted mt-8" id="npProgresoTxt" style="font-size:12.5px;">Preparando…</div></div>`:''}
       <div id="npFallo" hidden style="margin-top:16px;padding:12px;border-radius:12px;background:#FBE3E0;color:#8C2F24;text-align:left;font-size:13.5px;">
         <div id="npFalloTxt" style="margin-bottom:10px;"></div>
-        <button type="button" class="btn btn-primary btn-sm" id="npReintentar">Reintentar</button>
+        <div class="np-fallo-btns">
+          <button type="button" class="btn btn-primary btn-sm" id="npReintentar">Reintentar</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="npReFotosBtn" hidden>${icon('image')} Elegir las fotos otra vez</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="npReVideoBtn" hidden>${icon('play')} Elegir el video otra vez</button>
+        </div>
+        <input type="file" id="npReFotos" accept="image/*" multiple hidden>
+        <input type="file" id="npReVideo" accept="video/*" hidden>
       </div>
       <div id="npAcciones" style="display:${hay?'none':'flex'};flex-direction:column;gap:10px;margin-top:18px;">
         <button class="btn btn-primary btn-block" id="npaEstado" hidden>${icon('whatsapp')} Compartir al Estado de WhatsApp</button>
@@ -6075,7 +6266,7 @@ function modalProductoCreado(prod, fotos, video){
   document.getElementById('npaOtro').addEventListener('click', ()=>{ const a = DB.areaDe(prod); if(DB.hayAreas() && a) nuevoAreaClave = a.clave; closeModal(); navigate('a-nuevo'); });
   document.getElementById('npaInventario').addEventListener('click', ()=>{ closeModal(); irAInventario('en_inventario'); });
   if(!hay) return;
-  let fotosBuenas = 0, pendFotos = fotos.slice(), pendVideo = video || null;
+  let fotosBuenas = 0, pendFotos = fotos.slice(), pendVideo = video || null, enCola = 0, videoEnCola = false;
   const txt = t=>{ const e = document.getElementById('npProgresoTxt'); if(e) e.textContent = t; };
   const barra = p=>{ const e = document.getElementById('npProgresoBarra'); if(e) e.style.width = Math.round(p*100) + '%'; };
   const ejecutar = async ()=>{
@@ -6084,13 +6275,13 @@ function modalProductoCreado(prod, fotos, video){
     const fallos = [];
     if(pendFotos.length){
       const b = await DB.subirFotos(prod.id, 'inventario', pendFotos, (h, t)=>{ barra(h/t); txt('Subiendo fotos ' + h + ' de ' + t + '…'); });
-      fotosBuenas += b; pendFotos = DB.fotosFallidas.slice();
+      fotosBuenas += b; pendFotos = DB.fotosFallidas.slice(); enCola += DB.fotosEncoladas || 0;
       if(pendFotos.length) fallos.push(pendFotos.length + (pendFotos.length===1?' foto':' fotos') + (DB.ultimoErrorFoto ? ' (' + DB.ultimoErrorFoto + ')' : ''));
     }
     if(pendVideo){
       barra(0); txt('Preparando el video… no cierres esta pantalla');
-      const r = await DB.subirVideoProducto(prod.id, pendVideo, p=>{ barra(p); txt('Preparando el video… ' + Math.round(p*100) + '%'); }, ()=>{ barra(1); txt('Subiendo el video…'); });
-      if(r.ok) pendVideo = null; else fallos.push('el video (' + r.error + ')');
+      const r = await DB.subirVideoProducto(prod.id, pendVideo, p=>{ barra(p); txt('Preparando el video… ' + Math.round(p*100) + '%'); }, p=>{ barra(p || 0); txt('Subiendo el video… ' + Math.round((p || 0)*100) + '%'); });
+      if(r.ok){ pendVideo = null; if(r.enCola) videoEnCola = true; } else fallos.push('el video (' + r.error + ')');
     }
     await DB.fetchAll();
     const fresco = DB.state.productos.find(x=>x.id === prod.id) || prod;
@@ -6098,6 +6289,8 @@ function modalProductoCreado(prod, fotos, video){
     if(!acciones){ toast('Listo: ' + prod.nombre, fallos.length ? 'danger' : 'success'); return; } // cerró la pantalla antes de terminar
     document.getElementById('npProgreso').hidden = true;
     acciones.style.display = 'flex';
+    const quedan = [enCola ? enCola + (enCola===1 ? ' foto' : ' fotos') : '', videoEnCola ? 'el video' : ''].filter(Boolean).join(' y ');
+    if(quedan && !document.getElementById('npEnCola')) acciones.insertAdjacentHTML('beforebegin', `<div class="aviso-info np-en-cola" id="npEnCola">${icon('refresh')} La señal está débil: ${quedan} se ${enCola + (videoEnCola?1:0) === 1 ? 'termina' : 'terminan'} de subir solos. Puedes seguir trabajando.</div>`);
     if(fotosBuenas){
       const bEstado = document.getElementById('npaEstado');
       bEstado.hidden = false;
@@ -6108,8 +6301,23 @@ function modalProductoCreado(prod, fotos, video){
       document.getElementById('npFallo').hidden = false;
       const b = document.getElementById('npReintentar'), nuevo = b.cloneNode(true); b.replaceWith(nuevo);
       nuevo.addEventListener('click', ()=>{ acciones.style.display = 'none'; ejecutar(); });
+      document.getElementById('npReFotosBtn').hidden = !pendFotos.length;
+      document.getElementById('npReVideoBtn').hidden = !pendVideo;
     }
   };
+  // Si la foto o el video ya no se pueden abrir, se eligen de nuevo aquí mismo, sin perder el producto.
+  document.getElementById('npReFotosBtn').addEventListener('click', ()=>document.getElementById('npReFotos').click());
+  document.getElementById('npReVideoBtn').addEventListener('click', ()=>document.getElementById('npReVideo').click());
+  document.getElementById('npReFotos').addEventListener('change', e=>{
+    const nuevas = [...e.target.files].slice(0, Math.max(1, 5 - fotosBuenas)); e.target.value = '';
+    if(!nuevas.length) return;
+    pendFotos = nuevas; document.getElementById('npAcciones').style.display = 'none'; ejecutar();
+  });
+  document.getElementById('npReVideo').addEventListener('change', async e=>{
+    const f0 = e.target.files[0]; e.target.value = ''; if(!f0) return;
+    const f = await revisarVideoElegido(f0); if(!f) return;
+    pendVideo = f; document.getElementById('npAcciones').style.display = 'none'; ejecutar();
+  });
   ejecutar();
 }
 
@@ -6867,8 +7075,9 @@ function modalEditarProducto(p){
     if(res.ok && quitarVideo && esVideoSubido(p.url_video)) await DB.borrarVideoSubido(p.url_video);
     if(res.ok && videoNuevo){
       btn.textContent = 'Preparando el video…';
-      const r = await DB.subirVideoProducto(p.id, videoNuevo, pr=>{ btn.textContent = 'Preparando el video… ' + Math.round(pr*100) + '%'; }, ()=>{ btn.textContent = 'Subiendo el video…'; }, esVideoSubido(p.url_video) ? p.url_video : null);
+      const r = await DB.subirVideoProducto(p.id, videoNuevo, pr=>{ btn.textContent = 'Preparando el video… ' + Math.round(pr*100) + '%'; }, pr=>{ btn.textContent = 'Subiendo el video… ' + Math.round((pr || 0)*100) + '%'; }, esVideoSubido(p.url_video) ? p.url_video : null);
       if(!r.ok){ toast('No se pudo subir el video (' + r.error + '). Toca Guardar para reintentar','danger'); btn.textContent = 'Guardar cambios'; btn.disabled = false; return; }
+      if(r.enCola) toast('La señal está débil: el video se termina de subir solo', 'success');
     }
     if(res.ok && selCliente && selCliente.cambio() && !(await guardarClienteVenta(ventaEdit, selCliente))){ btn.textContent = 'Guardar cambios'; btn.disabled = false; return; }
     if(res.ok){ toast('Producto actualizado','success'); closeModal(); await refresh(); }
@@ -9508,6 +9717,7 @@ function showApp(user){
   buildSidebar();
   buildBottomNav();
   pintarBandaConexion();
+  subidas.cargar();
   iniciarBotonAtras();
   refreshBadges();
   iniciarRealtime();
